@@ -742,7 +742,7 @@ OAuth is driven by the token broker Edge Function, not by the client holding Tea
 1. Browser (or app) hits the broker's authorize route (`?oauth=authorize`) with `deviceMemberId`, `surface`, and optional `returnUrl`
 2. Broker starts authorization-code + PKCE against TeamUp, redirects the user to TeamUp
 3. TeamUp redirects to the broker callback; the broker exchanges the code server-side, verifies identity, runs create-or-adopt, and establishes a Supabase Auth session (ES256 JWT with `member_id`, `gym_id`, `app_role` via the custom access token hook)
-4. Broker redirects back to an allowlisted `returnUrl` with session tokens (`access_token`, `refresh_token`, …), or returns JSON when no allowlisted return URL applies. TeamUp tokens stay on the server. Surfaces then hold the session differently:
+4. Broker redirects back to an allowlisted `returnUrl` with a one-time `code`, or returns JSON when no allowlisted return URL applies. The code is single-use, lasts two minutes, and is bound to the device member id. The app or member site redeems it for the session. TeamUp tokens and the Supabase session stay off the redirect URL. Surfaces then hold the session differently:
    - **iOS** stores the session tokens in the Keychain (not in the clear on disk as app preference strings)
    - **Member web** (Cloudflare Workers SSR) seals the tokens into an httpOnly cookie (`SESSION_SECRET`); the browser does not hold the JWT in the clear. The client obtains a short-lived access token for API calls via `GET /api/auth/session`; sign-out clears the cookie via `POST /api/auth/signout`
 

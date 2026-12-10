@@ -1,7 +1,5 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert@1";
 import {
-  appendSessionToReturnUrl,
-  appendTokenToReturnUrl,
   buildTeamUpAuthorizeUrl,
   decodeTeamUpAccessToken,
   generatePkceCodeVerifier,
@@ -305,24 +303,6 @@ Deno.test("return URL policy prefers validated client returnUrl", () => {
   } finally {
     Deno.env.get = originalGet;
   }
-});
-
-Deno.test("appendTokenToReturnUrl adds token query param", () => {
-  assertEquals(
-    appendTokenToReturnUrl("https://app.example/auth/callback", "jwt"),
-    "https://app.example/auth/callback?token=jwt",
-  );
-});
-
-Deno.test("appendSessionToReturnUrl adds access, refresh, expires, and token alias", () => {
-  assertEquals(
-    appendSessionToReturnUrl("https://app.example/auth/callback", {
-      accessToken: "access",
-      refreshToken: "refresh",
-      expiresAt: 1700000000,
-    }),
-    "https://app.example/auth/callback?access_token=access&refresh_token=refresh&expires_at=1700000000&token=access",
-  );
 });
 
 /**

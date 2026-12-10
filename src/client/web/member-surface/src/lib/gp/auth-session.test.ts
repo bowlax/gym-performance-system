@@ -3,7 +3,7 @@ import {
   assertCleanRedirectLocation,
   buildBrokerAuthorizeUrl,
   isDeviceMemberId,
-  parseCallbackSessionParams,
+  sessionFromBrokerRedeemJson,
   sessionNeedsRefresh,
   toSessionJson,
   type AuthSessionData,
@@ -12,6 +12,7 @@ import {
   assertSessionJsonSafe,
   handleAuthSessionGet,
   handleOAuthCallback,
+  redeemBrokerLoginCode,
   type AuthSessionStore,
 } from "./auth-handlers";
 import { refreshGoTrueSession } from "./gotrue-refresh.server";
@@ -36,62 +37,122 @@ function memoryStore(initial: AuthSessionData | null = null): AuthSessionStore &
   };
 }
 
-describe("parseCallbackSessionParams", () => {
-  test("accepts access_token + refresh_token + expires_at", () => {
-    const url = new URL(
-      "https://example.com/auth/callback?access_token=at&refresh_token=rt&expires_at=1700000000",
+const DEVICE_ID = "550e8400-e29b-41d4-a716-446655440000";
+
+describe("sessionFromBrokerRedeemJson", () => {
+  test("reads the broker redeem body", () => {
+    const session = sessionFromBrokerRedeemJson(
+      {
+        access_token: "at",
+        refresh_token: "rt",
+        expires_at: 1_700_000_000,
+        token: "at",
+      },
+      1_600_000_000,
     );
-    const session = parseCallbackSessionParams(url);
-    expect(session?.accessToken).toBe("at");
-    expect(session?.refreshToken).toBe("rt");
-    expect(session?.expiresAt).toBe(1700000000);
+    expect(session).toEqual({
+      accessToken: "at",
+      refreshToken: "rt",
+      expiresAt: 1_700_000_000,
+      issuedAt: 1_600_000_000,
+    });
   });
 
-  test("accepts token alias for access_token", () => {
-    const url = new URL(
-      "https://example.com/auth/callback?token=at&refresh_token=rt&expires_at=1700000000",
-    );
-    expect(parseCallbackSessionParams(url)?.accessToken).toBe("at");
-  });
-
-  test("rejects missing refresh_token", () => {
-    const url = new URL(
-      "https://example.com/auth/callback?access_token=at&expires_at=1700000000",
-    );
-    expect(parseCallbackSessionParams(url)).toBeNull();
+  test("rejects a body without a refresh token", () => {
+    expect(sessionFromBrokerRedeemJson({ access_token: "at", expires_at: 1 })).toBeNull();
   });
 });
 
 describe("handleOAuthCallback", () => {
-  test("sets session and redirects clean (no tokens in Location)", async () => {
+  test("redeems the code and redirects clean", async () => {
     const store = memoryStore();
     const request = new Request(
-      "https://gymperf-member-web.7r2t2gzhkq.workers.dev/auth/callback?access_token=access-1&refresh_token=refresh-1&expires_at=9999999999",
+      "https://gymperf-member-web.example/auth/callback?code=one-time-code",
     );
-    const response = await handleOAuthCallback(request, store);
+    const response = await handleOAuthCallback(request, store, {
+      deviceMemberId: DEVICE_ID,
+      redeem: async (loginCode, deviceMemberId) => {
+        expect(loginCode).toBe("one-time-code");
+        expect(deviceMemberId).toBe(DEVICE_ID);
+        return {
+          accessToken: "access-1",
+          refreshToken: "refresh-1",
+          expiresAt: 9999999999,
+          issuedAt: 1,
+        };
+      },
+    });
 
     expect(response.status).toBe(302);
     const location = response.headers.get("Location");
     expect(location).toBe("/");
     assertCleanRedirectLocation(location!);
-    expect(location).not.toContain("access_token");
-    expect(location).not.toContain("refresh_token");
-    expect(location).not.toContain("token=");
-
-    const written = store.snapshot();
-    expect(written?.accessToken).toBe("access-1");
-    expect(written?.refreshToken).toBe("refresh-1");
-    expect(written?.expiresAt).toBe(9999999999);
+    expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(store.snapshot()?.accessToken).toBe("access-1");
+    expect(store.snapshot()?.refreshToken).toBe("refresh-1");
   });
 
-  test("returns 400 when params missing", async () => {
+  test("rejects session tokens in the callback URL", async () => {
     const store = memoryStore();
     const response = await handleOAuthCallback(
-      new Request("https://example.com/auth/callback?access_token=only"),
+      new Request(
+        "https://example.com/auth/callback?code=one-time&access_token=at&refresh_token=rt",
+      ),
       store,
+      {
+        deviceMemberId: DEVICE_ID,
+        redeem: async () => {
+          throw new Error("should not redeem");
+        },
+      },
     );
     expect(response.status).toBe(400);
     expect(store.snapshot()).toBeNull();
+  });
+
+  test("returns 400 when the code or device is missing", async () => {
+    const store = memoryStore();
+    const response = await handleOAuthCallback(
+      new Request("https://example.com/auth/callback?code=one-time"),
+      store,
+      {
+        deviceMemberId: null,
+        redeem: async () => {
+          throw new Error("should not redeem");
+        },
+      },
+    );
+    expect(response.status).toBe(400);
+    expect(store.snapshot()).toBeNull();
+  });
+});
+
+describe("redeemBrokerLoginCode", () => {
+  test("posts the code and device id and keeps the refresh token server-side", async () => {
+    const session = await redeemBrokerLoginCode({
+      loginCode: "one-time-code",
+      deviceMemberId: DEVICE_ID,
+      brokerUrl: "https://example.supabase.co/functions/v1/token-broker",
+      publishableKey: "publishable",
+      fetchImpl: async (input, init) => {
+        expect(String(input)).toContain("/functions/v1/token-broker");
+        expect(JSON.parse(String(init?.body))).toEqual({
+          loginCode: "one-time-code",
+          deviceMemberId: DEVICE_ID,
+        });
+        return new Response(
+          JSON.stringify({
+            access_token: "access-1",
+            refresh_token: "refresh-1",
+            expires_at: 1_700_000_000,
+            token: "access-1",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(session.accessToken).toBe("access-1");
+    expect(session.refreshToken).toBe("refresh-1");
   });
 });
 

@@ -28,58 +28,39 @@ struct ConnectAuthClientTests {
     }
 
     @Test
-    func oauthCallbackParsesTokenAndExpiry() throws {
-        let url = URL(string: "gymperformance://connect?token=abc.def.ghi&expires_at=1735689600")!
-        let session = try OAuthConnectAuthClient.session(fromCallbackURL: url)
-        #expect(session.token == "abc.def.ghi")
-        #expect(session.refreshToken == nil)
-        #expect(session.expiresAt == Date(timeIntervalSince1970: 1_735_689_600))
+    func oauthCallbackReadsLoginCode() throws {
+        let code = String(repeating: "a", count: 43)
+        let url = URL(string: "gymperformance://connect?code=\(code)")!
+        #expect(try OAuthConnectAuthClient.loginCode(fromCallbackURL: url) == code)
     }
 
     @Test
-    func oauthCallbackParsesAuthSessionPair() throws {
+    func oauthCallbackIgnoresSessionTokensInTheURL() {
         let url = URL(
             string: "gymperformance://connect?access_token=aaa.bbb.ccc&refresh_token=refresh.tok&expires_at=1735689600&token=aaa.bbb.ccc"
         )!
-        let session = try OAuthConnectAuthClient.session(fromCallbackURL: url)
+        #expect(throws: SyncError.self) {
+            try OAuthConnectAuthClient.loginCode(fromCallbackURL: url)
+        }
+    }
+
+    @Test
+    func redeemJSONReadsAuthSession() throws {
+        let json = Data(
+            #"{"access_token":"aaa.bbb.ccc","refresh_token":"refresh.tok","expires_at":1735689600,"token":"aaa.bbb.ccc"}"#
+                .utf8
+        )
+        let session = try OAuthConnectAuthClient.session(fromRedeemJSON: json)
         #expect(session.token == "aaa.bbb.ccc")
         #expect(session.refreshToken == "refresh.tok")
         #expect(session.expiresAt == Date(timeIntervalSince1970: 1_735_689_600))
     }
 
     @Test
-    func oauthCallbackParsesMangledDoubleQuestionMark() throws {
-        // TeamUp can mangle the callback by using "?" instead of "&" for subsequent params.
-        let url = URL(
-            string: "gymperformance://connect?access_token=aaa.bbb.ccc?refresh_token=refresh.tok?expires_at=1735689600?token=aaa.bbb.ccc"
-        )!
-        let session = try OAuthConnectAuthClient.session(fromCallbackURL: url)
-        #expect(session.token == "aaa.bbb.ccc")
-        #expect(session.refreshToken == "refresh.tok")
-        #expect(session.expiresAt == Date(timeIntervalSince1970: 1_735_689_600))
-    }
-
-    @Test
-    func oauthCallbackReassemblesJWTSegmentsSplitByQuestionMark() throws {
-        // Some redirects split JWT header/payload/signature on "?" instead of ".".
-        let url = URL(
-            string: "gymperformance://connect?access_token=aaa?bbb?ccc?refresh_token=refresh.tok?expires_at=1735689600"
-        )!
-        let session = try OAuthConnectAuthClient.session(fromCallbackURL: url)
-        #expect(session.token == "aaa.bbb.ccc")
-        #expect(session.refreshToken == "refresh.tok")
-    }
-
-    @Test
-    func oauthCallbackRejectsMissingToken() {
+    func oauthCallbackRejectsMissingLoginCode() {
         let url = URL(string: "gymperformance://connect?error=access_denied")!
-        do {
-            _ = try OAuthConnectAuthClient.session(fromCallbackURL: url)
-            Issue.record("Expected missing token to throw")
-        } catch is SyncError {
-            // expected
-        } catch {
-            Issue.record("Unexpected error: \(error)")
+        #expect(throws: SyncError.self) {
+            try OAuthConnectAuthClient.loginCode(fromCallbackURL: url)
         }
     }
 }

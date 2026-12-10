@@ -9,9 +9,14 @@
  *   - OAuth configured + any POST body (stub or a client-supplied bearer):
  *     rejected (403). Production sessions are minted only on the OAuth callback,
  *     after the broker exchanges the authorization code with TeamUp.
- *   - OAuth callback: Auth session ES256 `{ access_token, refresh_token,
- *     expires_at, token }`. Requires Custom Access Token Hook so app_metadata
- *     is promoted to top-level claims.
+ *   - OAuth callback: stores a one-time login code and redirects to the
+ *     allowlisted return URL with `?code=` (`ios` also gets the session
+ *     params for now, see callbackRedirectUrl). The client redeems that code
+ *     with POST `{ loginCode, deviceMemberId }` for the Auth session
+ *     (`access_token`, `refresh_token`, `expires_at`, `token`).
+ *     Requires Custom Access Token Hook so app_metadata is promoted to
+ *     top-level claims. With no allowlisted return URL the callback returns
+ *     that session JSON directly.
  *
  * When TeamUp OAuth env vars are set, also exposes GET authorize/callback
  * routes for backend-driven OAuth (authorization code + PKCE). Without those
@@ -56,8 +61,6 @@
 import { createClient, type SupabaseClient, type User } from "jsr:@supabase/supabase-js@2";
 import { SignJWT } from "jsr:@panva/jose@6";
 import {
-  appendSessionToReturnUrl,
-  appendTokenToReturnUrl,
   buildTeamUpAuthorizeUrl,
   decodeTeamUpAccessToken,
   exchangeTeamUpAuthorizationCode,
@@ -74,6 +77,15 @@ import {
   verifyOAuthState,
   type TeamUpVerificationResult,
 } from "../_shared/teamup-oauth.ts";
+import {
+  callbackRedirectUrl,
+  generateLoginCode,
+  isLoginCode,
+  LOGIN_HANDOFF_TTL_SECONDS,
+  loginCodeHash,
+  openLoginHandoff,
+  sealLoginHandoff,
+} from "../_shared/login-handoff.ts";
 import {
   customerDisplayName,
   customerRosterId,
@@ -754,6 +766,10 @@ async function handlePost(req: Request): Promise<Response> {
     return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
+  if (isLoginRedeemBody(body)) {
+    return await handleLoginRedeem(body);
+  }
+
   const request = parseRequestBody(body);
   if (!request) {
     return jsonResponse(
@@ -791,6 +807,121 @@ async function handlePost(req: Request): Promise<Response> {
   }
 
   return sessionJsonResponse(result);
+}
+
+function isLoginRedeemBody(body: unknown): boolean {
+  return typeof body === "object" && body !== null && "loginCode" in body;
+}
+
+function parseLoginRedeemBody(
+  body: unknown,
+): { loginCode: string; deviceMemberId: string } | null {
+  if (!isLoginRedeemBody(body)) return null;
+  const record = body as Record<string, unknown>;
+  const loginCode = record.loginCode;
+  const deviceMemberId = record.deviceMemberId;
+  if (typeof loginCode !== "string" || loginCode.length === 0) return null;
+  if (typeof deviceMemberId !== "string" || !UUID_PATTERN.test(deviceMemberId)) {
+    return null;
+  }
+  return { loginCode, deviceMemberId };
+}
+
+async function handleLoginRedeem(body: unknown): Promise<Response> {
+  const request = parseLoginRedeemBody(body);
+  if (!request) {
+    return jsonResponse(
+      {
+        error:
+          "Invalid request body. Expected loginCode and deviceMemberId (UUID).",
+      },
+      400,
+    );
+  }
+  if (!isLoginCode(request.loginCode)) {
+    return jsonResponse({ error: "Invalid or expired login code" }, 401);
+  }
+
+  const supabase = createServiceClient();
+  const codeHash = await loginCodeHash(request.loginCode);
+  const now = new Date().toISOString();
+  const deleted = await supabase
+    .from("broker_login_handoffs")
+    .delete()
+    .eq("code_hash", codeHash)
+    .gt("expires_at", now)
+    .select("sealed_payload")
+    .maybeSingle();
+  if (deleted.error || !deleted.data?.sealed_payload) {
+    return jsonResponse({ error: "Invalid or expired login code" }, 401);
+  }
+
+  let handoff;
+  try {
+    handoff = await openLoginHandoff(
+      deleted.data.sealed_payload,
+      requireEnv("OAUTH_STATE_SECRET"),
+    );
+  } catch {
+    return jsonResponse({ error: "Invalid or expired login code" }, 401);
+  }
+  if (
+    handoff.deviceMemberId.toLowerCase() !== request.deviceMemberId.toLowerCase()
+  ) {
+    return jsonResponse({ error: "Invalid or expired login code" }, 401);
+  }
+
+  return jsonResponse(
+    {
+      access_token: handoff.accessToken,
+      refresh_token: handoff.refreshToken,
+      expires_at: handoff.expiresAt,
+      token: handoff.accessToken,
+    },
+    200,
+  );
+}
+
+async function storeLoginHandoff(
+  session: {
+    accessToken: string;
+    refreshToken: string;
+    expiresAt: number;
+  },
+  deviceMemberId: string,
+): Promise<string> {
+  const code = generateLoginCode();
+  const secret = requireEnv("OAUTH_STATE_SECRET");
+  const sealed = await sealLoginHandoff(
+    {
+      accessToken: session.accessToken,
+      refreshToken: session.refreshToken,
+      expiresAt: session.expiresAt,
+      deviceMemberId,
+    },
+    secret,
+  );
+  const supabase = createServiceClient();
+  const expiresAt = new Date(Date.now() + LOGIN_HANDOFF_TTL_SECONDS * 1000)
+    .toISOString();
+  await supabase
+    .from("broker_login_handoffs")
+    .delete()
+    .lt("expires_at", new Date().toISOString());
+  const inserted = await supabase.from("broker_login_handoffs").insert({
+    code_hash: await loginCodeHash(code),
+    sealed_payload: sealed,
+    expires_at: expiresAt,
+  });
+  if (inserted.error) {
+    console.error(
+      "token-broker handoff insert:",
+      inserted.error.code,
+      inserted.error.message,
+    );
+    throw inserted.error;
+  }
+  return code;
 }
 
 async function handleOAuthAuthorize(req: Request): Promise<Response> {
@@ -898,17 +1029,30 @@ async function handleOAuthCallback(req: Request): Promise<Response> {
     state.returnUrl,
   );
   if (returnUrl) {
-    if (result.kind === "auth") {
-      return redirectResponse(
-        appendSessionToReturnUrl(returnUrl, {
+    if (result.kind !== "auth") {
+      return jsonResponse({ error: "Internal server error" }, 500);
+    }
+    const code = await storeLoginHandoff(
+      {
+        accessToken: result.accessToken,
+        refreshToken: result.refreshToken,
+        expiresAt: result.expiresAt,
+      },
+      state.deviceMemberId,
+    );
+    return new Response(null, {
+      status: 302,
+      headers: {
+        ...corsHeaders,
+        Location: callbackRedirectUrl(state.surface, returnUrl, code, {
           accessToken: result.accessToken,
           refreshToken: result.refreshToken,
           expiresAt: result.expiresAt,
         }),
-      );
-    }
-    // Defensive: OAuth callback should never be HS256, but keep a fallback.
-    return redirectResponse(appendTokenToReturnUrl(returnUrl, result.token));
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
   }
 
   return sessionJsonResponse(result);

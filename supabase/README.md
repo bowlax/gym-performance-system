@@ -122,7 +122,7 @@ Other optional OAuth overrides: `TEAMUP_OAUTH_SCOPE`, `TEAMUP_OAUTH_AUTHORIZE_UR
 open 'http://127.0.0.1:54321/functions/v1/token-broker?oauth=authorize&deviceMemberId=aaaaaaaa-0000-0000-0000-000000000001&surface=memberWeb&returnUrl=http://localhost:5173/auth/callback'
 ```
 
-After TeamUp login, the broker exchanges the code, establishes an Auth session (ES256), and redirects to the allowlisted `returnUrl` with `access_token` / `refresh_token` (or returns JSON if `returnUrl` was missing or not on that surface’s allowlist).
+After TeamUp login, the broker exchanges the code, establishes an Auth session (ES256), and redirects to the allowlisted `returnUrl` with a one-time `code` (or returns JSON if `returnUrl` was missing or not on that surface’s allowlist). The client POSTs `{ loginCode, deviceMemberId }` to this function to receive the session. Apply `20261124134000_broker_login_handoffs.sql` before deploying this broker.
 
 ## Token broker — deploy
 

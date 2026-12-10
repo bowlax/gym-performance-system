@@ -133,6 +133,46 @@ Deno.test(
 );
 
 Deno.test(
+  "HTTP POST login code is not a client-supplied TeamUp token",
+  async () => {
+    const originalGet = Deno.env.get.bind(Deno.env);
+    Deno.env.get = oauthConfiguredEnvGet;
+    try {
+      const res = await handleBrokerRequest(
+        new Request("http://localhost/functions/v1/token-broker", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            loginCode: "not-a-code",
+            deviceMemberId: "aaaaaaaa-0000-0000-0000-000000000001",
+          }),
+        }),
+      );
+      assertEquals(res.status, 401);
+      const body = await res.json() as { error?: string; access_token?: string };
+      assertEquals(body.access_token, undefined);
+      assertEquals(body.error, "Invalid or expired login code");
+    } finally {
+      Deno.env.get = originalGet;
+    }
+  },
+);
+
+Deno.test(
+  "HTTP POST login redeem requires a device member id",
+  async () => {
+    const res = await handleBrokerRequest(
+      new Request("http://localhost/functions/v1/token-broker", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ loginCode: "a".repeat(43) }),
+      }),
+    );
+    assertEquals(res.status, 400);
+  },
+);
+
+Deno.test(
   "HTTP GET authorize keeps exact iOS callback when allowlisted",
   async () => {
     const originalGet = Deno.env.get.bind(Deno.env);

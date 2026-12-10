@@ -31,24 +31,25 @@ export interface GoTrueRefreshedSession {
   expiresAt: number;
 }
 
-export function parseCallbackSessionParams(url: URL): AuthSessionData | null {
-  const accessToken =
-    url.searchParams.get("access_token") ?? url.searchParams.get("token");
-  const refreshToken = url.searchParams.get("refresh_token");
-  const expiresRaw = url.searchParams.get("expires_at");
-
-  if (!accessToken || accessToken.length === 0) return null;
-  if (!refreshToken || refreshToken.length === 0) return null;
-  if (!expiresRaw) return null;
-
-  const expiresAt = Number(expiresRaw);
-  if (!Number.isFinite(expiresAt) || expiresAt <= 0) return null;
-
+export function sessionFromBrokerRedeemJson(
+  body: unknown,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): AuthSessionData | null {
+  if (typeof body !== "object" || body === null) return null;
+  const record = body as Record<string, unknown>;
+  const accessToken = record.access_token ?? record.token;
+  const refreshToken = record.refresh_token;
+  const expiresAt = record.expires_at;
+  if (typeof accessToken !== "string" || accessToken.length === 0) return null;
+  if (typeof refreshToken !== "string" || refreshToken.length === 0) return null;
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= 0) {
+    return null;
+  }
   return {
     accessToken,
     refreshToken,
     expiresAt,
-    issuedAt: Math.floor(Date.now() / 1000),
+    issuedAt: nowSeconds,
   };
 }
 
@@ -83,10 +84,16 @@ export function toSessionJson(data: AuthSessionData): SessionJsonResponse {
   };
 }
 
-/** Ensure Location has no auth tokens (defense in depth for redirect checks). */
+/** Ensure Location has no auth tokens or the one-time login code. */
 export function assertCleanRedirectLocation(location: string): void {
   const url = new URL(location, "https://example.invalid");
-  for (const key of ["access_token", "refresh_token", "token", "expires_at"]) {
+  for (const key of [
+    "access_token",
+    "refresh_token",
+    "token",
+    "expires_at",
+    "code",
+  ]) {
     if (url.searchParams.has(key)) {
       throw new Error(`Redirect Location must not include ${key}`);
     }

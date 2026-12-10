@@ -37,8 +37,8 @@ struct StubConnectAuthClient: ConnectAuthClient {
 /// Production TeamUp OAuth client using ASWebAuthenticationSession (#17).
 ///
 /// Opens the broker authorize URL in a system browser sheet. The broker
-/// redirects TeamUp → exchanges code → mints Supabase JWT → redirects back
-/// to `gymperformance://connect?access_token=...&refresh_token=...&expires_at=...&token=...`.
+/// redirects back to `gymperformance://connect?code=...`. This client
+/// redeems that one-time code for the Supabase session.
 struct OAuthConnectAuthClient: ConnectAuthClient {
     static let callbackScheme = "gymperformance"
     static let callbackHost = "connect"
@@ -75,7 +75,11 @@ struct OAuthConnectAuthClient: ConnectAuthClient {
             deviceMemberId: deviceMemberId
         )
         let callbackURL = try await openAuthorize(authorizeURL)
-        return try Self.session(fromCallbackURL: callbackURL)
+        let loginCode = try Self.loginCode(fromCallbackURL: callbackURL)
+        return try await redeemLoginCode(
+            loginCode,
+            deviceMemberId: deviceMemberId
+        )
     }
 
     // MARK: - ASWebAuthenticationSession
@@ -107,55 +111,66 @@ struct OAuthConnectAuthClient: ConnectAuthClient {
 
     // MARK: - Callback parsing
 
-    /// Parses broker redirect query params into a `BrokerSession`.
-    ///
-    /// Tolerates the "mangled" double-`?` form where an upstream redirect
-    /// replaces `&` with a second `?` (same bug TeamUp's callback exhibited).
-    /// Also reassembles JWTs whose `.` segments were split by `?` separators.
-    /// Example: `gymperformance://connect?access_token=X?refresh_token=Y`
-    static func session(fromCallbackURL url: URL) throws -> BrokerSession {
+    /// The redirect carries a one-time code, not the session.
+    static func loginCode(fromCallbackURL url: URL) throws -> String {
         let pairs = rawQueryPairs(from: url)
-        var access: String?
-        var refresh: String?
-        var expiresAt: Date?
-
-        var index = 0
-        while index < pairs.count {
-            let pair = pairs[index]
-            if pair.hasPrefix("access_token=") {
-                let raw = decodeQueryValue(String(pair.dropFirst("access_token=".count)))
-                access = reassembleJWTIfNeeded(
-                    startingWith: raw,
-                    pairs: pairs,
-                    index: &index
-                )
-            } else if pair.hasPrefix("token="), access == nil {
-                let raw = decodeQueryValue(String(pair.dropFirst("token=".count)))
-                access = reassembleJWTIfNeeded(
-                    startingWith: raw,
-                    pairs: pairs,
-                    index: &index
-                )
-            } else if pair.hasPrefix("refresh_token=") {
-                refresh = decodeQueryValue(String(pair.dropFirst("refresh_token=".count)))
-            } else if pair.hasPrefix("expires_at=") {
-                let raw = decodeQueryValue(String(pair.dropFirst("expires_at=".count)))
-                if let seconds = Double(raw) {
-                    expiresAt = Date(timeIntervalSince1970: seconds)
-                }
-            }
-            index += 1
+        for pair in pairs {
+            guard pair.hasPrefix("code=") else { continue }
+            let raw = decodeQueryValue(String(pair.dropFirst("code=".count)))
+            if isLoginCode(raw) { return raw }
         }
+        throw SyncError.invalidBrokerToken("OAuth callback missing login code")
+    }
 
-        guard let access, JWTClaimsDecoder.isWellFormedJWT(access) else {
-            throw SyncError.invalidBrokerToken("OAuth callback missing token")
+    static func session(fromRedeemJSON data: Data) throws -> BrokerSession {
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let access =
+            (object?["access_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (object?["token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        guard let access else {
+            throw SyncError.invalidBrokerToken("Broker response did not include token")
         }
-
+        let refresh = (object?["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let expiresAt: Date?
+        if let expiresAtSeconds = object?["expires_at"] as? Double {
+            expiresAt = Date(timeIntervalSince1970: expiresAtSeconds)
+        } else if let expiresAtSeconds = object?["expires_at"] as? Int {
+            expiresAt = Date(timeIntervalSince1970: TimeInterval(expiresAtSeconds))
+        } else {
+            expiresAt = nil
+        }
         return BrokerSession(
-            token: JWTClaimsDecoder.normalizeToken(access),
-            refreshToken: refresh.flatMap { $0.isEmpty ? nil : $0 },
+            token: access,
+            refreshToken: refresh,
             expiresAt: expiresAt
         )
+    }
+
+    private func redeemLoginCode(
+        _ loginCode: String,
+        deviceMemberId: UUID
+    ) async throws -> BrokerSession {
+        var request = URLRequest(url: brokerAuthorizeURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(publishableKey)", forHTTPHeaderField: "Authorization")
+        request.setValue(publishableKey, forHTTPHeaderField: "apikey")
+        let body: [String: String] = [
+            "loginCode": loginCode,
+            "deviceMemberId": deviceMemberId.uuidString,
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw SyncError.brokerRejected(statusCode: -1, detail: "No HTTP response")
+        }
+        guard (200 ... 299).contains(http.statusCode) else {
+            throw SyncError.brokerRejected(
+                statusCode: http.statusCode,
+                detail: "Login code redeem failed"
+            )
+        }
+        return try Self.session(fromRedeemJSON: data)
     }
 
     static func authorizeURL(
@@ -178,45 +193,24 @@ struct OAuthConnectAuthClient: ConnectAuthClient {
         return authorizeURL
     }
 
-    /// Extracts query pairs robustly, handling the case where a second `?`
-    /// appears instead of `&` (mangled redirect from upstream OAuth providers).
+    private static func isLoginCode(_ value: String) -> Bool {
+        guard value.count == 43 else { return false }
+        let allowed = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        )
+        return value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    /// Extracts query pairs robustly, handling a second `?` in place of `&`.
     private static func rawQueryPairs(from url: URL) -> [String] {
         let urlString = url.absoluteString
-
         guard let queryStart = urlString.firstIndex(of: "?") else { return [] }
         let queryString = String(urlString[urlString.index(after: queryStart)...])
         return queryString.components(separatedBy: CharacterSet(charactersIn: "&?"))
     }
 
-    private static let knownQueryParamNames: Set<String> = [
-        "access_token", "refresh_token", "expires_at", "token", "error",
-    ]
-
-    private static func isKnownParamPair(_ pair: String) -> Bool {
-        guard let separator = pair.firstIndex(of: "=") else { return false }
-        let name = String(pair[..<separator])
-        return knownQueryParamNames.contains(name)
-    }
-
     private static func decodeQueryValue(_ raw: String) -> String {
         raw.removingPercentEncoding ?? raw
-    }
-
-    /// When upstream mangling splits a JWT on `?` instead of `.`, stitch segments
-    /// until we have header.payload.signature or hit the next known query param.
-    private static func reassembleJWTIfNeeded(
-        startingWith firstSegment: String,
-        pairs: [String],
-        index: inout Int
-    ) -> String {
-        var value = JWTClaimsDecoder.normalizeToken(firstSegment)
-        while !JWTClaimsDecoder.isWellFormedJWT(value), index + 1 < pairs.count {
-            let next = pairs[index + 1]
-            if isKnownParamPair(next) { break }
-            index += 1
-            value += ".\(decodeQueryValue(next))"
-        }
-        return value
     }
 }
 

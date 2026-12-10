@@ -5,7 +5,7 @@
 
 import {
   assertCleanRedirectLocation,
-  parseCallbackSessionParams,
+  sessionFromBrokerRedeemJson,
   sessionNeedsRefresh,
   toSessionJson,
   type AuthSessionData,
@@ -21,20 +21,46 @@ export interface AuthSessionStore {
   clear(): Promise<void>;
 }
 
+export interface LoginCodeRedeemer {
+  deviceMemberId: string | null;
+  redeem(loginCode: string, deviceMemberId: string): Promise<AuthSessionData>;
+}
+
+const UNSAFE_CALLBACK_PARAMS = [
+  "access_token",
+  "refresh_token",
+  "token",
+  "expires_at",
+];
+
 export async function handleOAuthCallback(
   request: Request,
   store: Pick<AuthSessionStore, "write">,
+  redeemer: LoginCodeRedeemer,
 ): Promise<Response> {
   const url = new URL(request.url);
-  const session = parseCallbackSessionParams(url);
-
-  if (!session) {
+  if (UNSAFE_CALLBACK_PARAMS.some((key) => url.searchParams.has(key))) {
     return Response.json(
-      {
-        error:
-          "OAuth callback missing access_token/token, refresh_token, or expires_at",
-      },
+      { error: "OAuth callback must not include session tokens" },
       { status: 400, headers: NO_STORE },
+    );
+  }
+
+  const loginCode = url.searchParams.get("code")?.trim() ?? "";
+  if (!loginCode || !redeemer.deviceMemberId) {
+    return Response.json(
+      { error: "OAuth callback missing login code or device" },
+      { status: 400, headers: NO_STORE },
+    );
+  }
+
+  let session: AuthSessionData;
+  try {
+    session = await redeemer.redeem(loginCode, redeemer.deviceMemberId);
+  } catch {
+    return Response.json(
+      { error: "Invalid or expired login code" },
+      { status: 401, headers: NO_STORE },
     );
   }
 
@@ -48,8 +74,43 @@ export async function handleOAuthCallback(
     headers: {
       Location: location,
       "Cache-Control": "private, no-store",
+      "Referrer-Policy": "no-referrer",
     },
   });
+}
+
+export async function redeemBrokerLoginCode(params: {
+  loginCode: string;
+  deviceMemberId: string;
+  brokerUrl: string;
+  publishableKey: string;
+  fetchImpl?: typeof fetch;
+}): Promise<AuthSessionData> {
+  const fetchImpl = params.fetchImpl ?? fetch;
+  const response = await fetchImpl(params.brokerUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${params.publishableKey}`,
+      apikey: params.publishableKey,
+    },
+    body: JSON.stringify({
+      loginCode: params.loginCode,
+      deviceMemberId: params.deviceMemberId,
+    }),
+  });
+  if (!response.ok) {
+    throw new Error("Login code redeem failed");
+  }
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    throw new Error("Login code redeem failed");
+  }
+  const session = sessionFromBrokerRedeemJson(parsed);
+  if (!session) throw new Error("Login code redeem failed");
+  return session;
 }
 
 export async function handleAuthSessionGet(params: {
