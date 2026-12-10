@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "gymperf-log-reminder-cron",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-09-02",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  // HTTP does nothing. The cron secret never sits on the owner API worker.
+  // Secrets: `wrangler secret put LOG_REMINDER_CRON_SECRET` and
+  // `wrangler secret put SUPABASE_PUBLISHABLE_KEY`.
+  "triggers": {
+    "crons": ["0 8,9,10,11,13,14,20,21 * * *"]
+  },
+  "vars": {
+    "SUPABASE_URL": "https://ivrsxhuktebvypgtfoww.supabase.co"
+  }
+}

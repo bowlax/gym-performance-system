@@ -1,0 +1,14 @@
+{
+  "name": "gymperf-log-reminder-cron",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test src",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "typescript": "^5.8.3",
+    "wrangler": "^4.118.0"
+  }
+}

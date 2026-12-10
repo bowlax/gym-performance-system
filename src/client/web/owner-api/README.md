@@ -65,7 +65,9 @@ run as `count`), not a raw set list. `achieved_at` is a calendar date.
 1. Create KV: `npx wrangler kv namespace create OWNER_SESSION` and paste the
    id into `wrangler.jsonc`.
 2. Secrets: `npx wrangler secret put OWNER_BOT_KEY`, `OWNER_SESSION_SECRET`
-   (≥ 32 chars each), `SUPABASE_PUBLISHABLE_KEY`.
+   (≥ 32 chars each), `SUPABASE_PUBLISHABLE_KEY`. Log-reminder cron is a
+   separate worker (`src/client/web/log-reminder-cron`) and its secret is
+   not set here.
 3. Provision Auth users (real emails, no TeamUp):
 
 ```bash
@@ -101,7 +103,8 @@ TEAMUP_M2M_TOKEN=... node scripts/probe-teamup-customers.mjs
 
 Then `npx supabase secrets set TEAMUP_M2M_TOKEN=...` (plus existing
 `TEAMUP_OAUTH_PROVIDER_ID`). Daily cron on this Worker refreshes names at
-05:00 UTC.
+05:00 UTC. Log reminders are not this cron. See
+`src/client/web/log-reminder-cron/README.md`.
 
 ## Live refresh proof
 

@@ -1,10 +1,6 @@
 import { authorizeBotKey } from "./bot-auth";
 import { refreshGoTrueSession } from "./gotrue-refresh";
-import {
-  LOG_REMINDER_CRON,
-  NAME_SYNC_CRON,
-  shouldRunLogReminder,
-} from "./london-schedule";
+import { LOG_REMINDER_CRON, NAME_SYNC_CRON } from "./london-schedule";
 import {
   parseOwnerViewQuery,
   VIEW_ROUTES,
@@ -31,7 +27,6 @@ export interface OwnerApiEnv {
   OWNER_SESSION: OwnerSessionKv;
   SUPABASE_URL: string;
   SUPABASE_PUBLISHABLE_KEY: string;
-  LOG_REMINDER_CRON_SECRET?: string;
 }
 
 export interface OwnerApiDeps {
@@ -259,34 +254,6 @@ function isLogReminderCron(cron: string): boolean {
   return cron === LOG_REMINDER_CRON || cron === "0 * * * *";
 }
 
-async function invokeLogReminders(
-  env: OwnerApiEnv,
-  deps: OwnerApiDeps,
-  scheduledTime: number,
-): Promise<void> {
-  const secret = env.LOG_REMINDER_CRON_SECRET?.trim();
-  if (!secret) {
-    throw new Error("LOG_REMINDER_CRON_SECRET is not configured");
-  }
-  const fetchImpl = deps.fetchImpl ?? fetch;
-  const target = new URL(
-    "functions/v1/log-reminders",
-    env.SUPABASE_URL.endsWith("/") ? env.SUPABASE_URL : `${env.SUPABASE_URL}/`,
-  );
-  const response = await fetchImpl(target.toString(), {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${secret}`,
-      apikey: env.SUPABASE_PUBLISHABLE_KEY,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ now: new Date(scheduledTime).toISOString() }),
-  });
-  if (!response.ok) {
-    throw new Error(`Scheduled log reminder failed (HTTP ${response.status})`);
-  }
-}
-
 export async function handleOwnerScheduled(
   env: OwnerApiEnv,
   deps: OwnerApiDeps = {},
@@ -295,11 +262,9 @@ export async function handleOwnerScheduled(
     scheduledTime: Date.now(),
   },
 ): Promise<void> {
-  if (isLogReminderCron(event.cron)) {
-    if (!shouldRunLogReminder(event.scheduledTime)) return;
-    await invokeLogReminders(env, deps, event.scheduledTime);
-    return;
-  }
+  // Reminder runs live on gymperf-log-reminder-cron. Ignore a leftover
+  // trigger here so it cannot use the owner session.
+  if (isLogReminderCron(event.cron)) return;
 
   const resolved = await resolveOwnerAccessToken(env, deps);
   const refreshRequest = new Request("https://owner.local/api/owner/members?refresh=1", {
