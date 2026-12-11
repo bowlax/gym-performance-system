@@ -796,6 +796,12 @@ The Supabase JWT carries `member_id`, `gym_id`, and `app_role`. RLS policies use
 - Soft-deleted rows excluded from normal reads
 - GDPR hard-delete is a privileged operation not exposed to member or coach roles
 
+### Gym kiosk (separate repository)
+
+Gym kiosk logging is a web app, used in the browser, that lives in a separate repository, [bowlax/gym-performance-kiosk](https://github.com/bowlax/gym-performance-kiosk). It reuses this Supabase project, member identity, and `teamup_email` / `teamup_roster_id`, through `kiosk_pending_sessions` and `commit_kiosk_pending`. Full design: that repo's `docs/kiosk-logging-requirements.md`.
+
+If `teamup_email`, `teamup_roster_id`, or the `members` table shape changes here, check the kiosk repo. Nothing links the two repositories automatically.
+
 
 ---
 
